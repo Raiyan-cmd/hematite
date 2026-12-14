@@ -9,8 +9,13 @@ below `Unreleased` are generated from Conventional Commits at release time.
 
 ### Added
 
-- Workspace with `hematite-core` (domain and diagnostics) and `hematite-cli`.
+- Workspace with `hematite-core` (domain and diagnostics), `hematite-android`
+  (device bridge client) and `hematite-cli`.
 - `hematite doctor` with human and `--json` output.
+- `hematite devices` listing phones and their connection state, including the
+  unauthorized prompt and offline cables.
+- Device bridge client: host-protocol queries, transport switching, and framed
+  shell execution with exit status.
 - CI on Windows and Linux: formatting, clippy, tests, dependency policy.
 
 [Unreleased]: https://github.com/Raiyan-cmd/hematite/commits/main

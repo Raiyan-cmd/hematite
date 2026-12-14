@@ -9,5 +9,7 @@
 #![forbid(unsafe_code)]
 
 pub mod adb;
+pub mod content;
 
-pub use adb::{AdbClient, AdbError, DEFAULT_ADB_PORT, Device, DeviceState};
+pub use adb::{AdbClient, AdbError, DEFAULT_ADB_PORT, Device, DeviceState, ShellOutput};
+pub use content::{Row, parse_rows};

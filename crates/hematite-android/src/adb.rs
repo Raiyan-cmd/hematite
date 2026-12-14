@@ -86,6 +86,25 @@ impl fmt::Display for DeviceState {
     }
 }
 
+/// Result of running a shell command on a phone.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ShellOutput {
+    /// Everything the command wrote to standard output.
+    pub stdout: String,
+    /// Everything it wrote to standard error.
+    pub stderr: String,
+    /// The command's exit status. Zero means success.
+    pub exit_code: u32,
+}
+
+impl ShellOutput {
+    /// Whether the command reported success.
+    #[must_use]
+    pub fn is_success(&self) -> bool {
+        self.exit_code == 0
+    }
+}
+
 /// Everything that can go wrong talking to the bridge.
 #[derive(Debug, Error)]
 pub enum AdbError {
@@ -179,6 +198,40 @@ impl AdbClient {
             .map_err(|_| AdbError::Protocol(format!("bad version `{payload}`")))
     }
 
+    /// Run a shell command on one device and collect its output.
+    ///
+    /// Uses the framed shell protocol so the command's exit status survives; a
+    /// non-zero status is returned as data, not as a transport error, because
+    /// callers often want to inspect it.
+    pub fn shell(&self, serial: &str, command: &str) -> Result<ShellOutput, AdbError> {
+        if serial.is_empty() {
+            return Err(AdbError::Protocol("no device serial given".to_owned()));
+        }
+        let mut stream = self.connect()?;
+        self.open_transport(&mut stream, serial)?;
+        write_request(&mut stream, &format!("shell,v2,raw:{command}"))?;
+        expect_okay(&mut stream)?;
+
+        let mut output = ShellOutput::default();
+        while let Some((id, payload)) = read_packet(&mut stream)? {
+            match id {
+                1 => output.stdout.push_str(&String::from_utf8_lossy(&payload)),
+                2 => output.stderr.push_str(&String::from_utf8_lossy(&payload)),
+                3 => {
+                    output.exit_code = payload.first().copied().unwrap_or(0).into();
+                    break;
+                }
+                _ => {}
+            }
+        }
+        Ok(output)
+    }
+
+    fn open_transport(&self, stream: &mut TcpStream, serial: &str) -> Result<(), AdbError> {
+        write_request(stream, &format!("host:transport:{serial}"))?;
+        expect_okay(stream)
+    }
+
     fn query(&self, service: &str) -> Result<String, AdbError> {
         let mut stream = self.connect()?;
         write_request(&mut stream, service)?;
@@ -239,6 +292,42 @@ fn read_reply(stream: &mut TcpStream) -> Result<String, AdbError> {
             String::from_utf8_lossy(other)
         ))),
     }
+}
+
+/// Read a bare status word, used when a transport switch has no payload.
+fn expect_okay(stream: &mut TcpStream) -> Result<(), AdbError> {
+    let status = read_exact_array::<4>(stream)?;
+    match &status {
+        b"OKAY" => Ok(()),
+        b"FAIL" => {
+            let length = read_hex_length(stream)?;
+            let mut payload = vec![0_u8; length];
+            stream.read_exact(&mut payload)?;
+            Err(AdbError::Rejected(
+                String::from_utf8_lossy(&payload).into_owned(),
+            ))
+        }
+        other => Err(AdbError::Protocol(format!(
+            "expected OKAY or FAIL, got {:?}",
+            String::from_utf8_lossy(other)
+        ))),
+    }
+}
+
+/// Read one framed shell packet: kind byte, little-endian length, payload.
+///
+/// A clean end of stream is `None`; anything else is an error.
+fn read_packet(stream: &mut TcpStream) -> Result<Option<(u8, Vec<u8>)>, AdbError> {
+    let mut header = [0_u8; 5];
+    match stream.read_exact(&mut header) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(err) => return Err(AdbError::Io(err)),
+    }
+    let length = u32::from_le_bytes([header[1], header[2], header[3], header[4]]) as usize;
+    let mut payload = vec![0_u8; length];
+    stream.read_exact(&mut payload)?;
+    Ok(Some((header[0], payload)))
 }
 
 fn read_hex_length(stream: &mut TcpStream) -> Result<usize, AdbError> {
@@ -340,6 +429,83 @@ mod tests {
         let text = err.to_string();
         assert!(text.contains("not answering"), "unhelpful: {text}");
         assert!(text.contains("adb start-server"), "no remedy: {text}");
+    }
+
+    fn read_request(stream: &mut TcpStream) -> String {
+        let mut length_buf = [0_u8; 4];
+        stream.read_exact(&mut length_buf).expect("length");
+        let length = usize::from_str_radix(std::str::from_utf8(&length_buf).expect("ascii"), 16)
+            .expect("hex");
+        let mut payload = vec![0_u8; length];
+        stream.read_exact(&mut payload).expect("payload");
+        String::from_utf8(payload).expect("utf8")
+    }
+
+    /// A bridge that accepts a transport switch, then a framed shell command.
+    fn fake_shell_bridge(packets: Vec<(u8, Vec<u8>)>) -> SocketAddr {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+        let address = listener.local_addr().expect("addr");
+        thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let first = read_request(&mut stream);
+                assert!(
+                    first.starts_with("host:transport:"),
+                    "first request: {first}"
+                );
+                let _ = stream.write_all(b"OKAY");
+                let second = read_request(&mut stream);
+                assert!(
+                    second.starts_with("shell,v2,raw:"),
+                    "second request: {second}"
+                );
+                let _ = stream.write_all(b"OKAY");
+                for (id, payload) in packets {
+                    let mut frame = Vec::with_capacity(5 + payload.len());
+                    frame.push(id);
+                    frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+                    frame.extend_from_slice(&payload);
+                    let _ = stream.write_all(&frame);
+                }
+                let _ = stream.flush();
+            }
+        });
+        address
+    }
+
+    #[test]
+    fn shell_collects_output_and_exit_code() {
+        let address = fake_shell_bridge(vec![
+            (1, b"Pixel 8\n".to_vec()),
+            (2, b"warning\n".to_vec()),
+            (3, vec![0]),
+        ]);
+        let client =
+            AdbClient::new(address).with_timeouts(Duration::from_secs(2), Duration::from_secs(2));
+        let out = client
+            .shell("R58M1234", "getprop ro.product.model")
+            .expect("shell");
+        assert_eq!(out.stdout, "Pixel 8\n");
+        assert_eq!(out.stderr, "warning\n");
+        assert_eq!(out.exit_code, 0);
+        assert!(out.is_success());
+    }
+
+    #[test]
+    fn shell_preserves_a_failing_exit_code() {
+        let address = fake_shell_bridge(vec![(2, b"no such file\n".to_vec()), (3, vec![7])]);
+        let client =
+            AdbClient::new(address).with_timeouts(Duration::from_secs(2), Duration::from_secs(2));
+        let out = client.shell("R58M1234", "cat /nope").expect("shell");
+        assert_eq!(out.exit_code, 7);
+        assert!(!out.is_success());
+        assert!(out.stderr.contains("no such file"));
+    }
+
+    #[test]
+    fn shell_refuses_an_empty_serial() {
+        let client = AdbClient::local();
+        let err = client.shell("", "id").expect_err("must fail");
+        assert!(matches!(err, AdbError::Protocol(_)));
     }
 
     #[test]
