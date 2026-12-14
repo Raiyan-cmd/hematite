@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/hematite-core", "crates/hematite-cli"]
+members = ["crates/hematite-core", "crates/hematite-android", "crates/hematite-cli"]
 
 [workspace.package]
 version = "0.1.0"
@@ -8,7 +8,6 @@ edition = "2024"
 rust-version = "1.90"
 license = "MIT OR Apache-2.0"
 authors = ["Hematite contributors"]
-description = "Move your data between Android phones and your PC."
 repository = "https://github.com/Raiyan-cmd/hematite"
 readme = "README.md"
 
@@ -17,6 +16,7 @@ anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 

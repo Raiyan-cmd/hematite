@@ -1,0 +1,13 @@
+//! Android device discovery and transport for Hematite.
+//!
+//! Hematite talks to phones through Android's own device bridge rather than a
+//! vendor-specific driver stack. That is what makes it work across
+//! manufacturers: the phone side is the same everywhere, and the same protocol
+//! also runs over the network.
+
+#![deny(missing_docs)]
+#![forbid(unsafe_code)]
+
+pub mod adb;
+
+pub use adb::{AdbClient, AdbError, DEFAULT_ADB_PORT, Device, DeviceState};

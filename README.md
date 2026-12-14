@@ -47,6 +47,15 @@ Machine-readable form, for scripts:
 $ hematite doctor --json
 ```
 
+See which phones the computer can see:
+
+```console
+$ hematite devices
+1 phone connected
+
+  R58M1234                 ready
+```
+
 ## How it works
 
 ```
@@ -66,7 +75,7 @@ own.
 | Milestone | Goal |
 | --- | --- |
 | 0 | Foundation: workspace, CI, `doctor` — **in progress** |
-| 1 | Detect phones, authorize, hotplug |
+| 1 | Detect phones, authorize, hotplug — **discovery done** |
 | 2 | Extract contacts, messages, call logs, calendars, media |
 | 3 | Transfer engine with resume and verification |
 | 4 | Backup and restore |

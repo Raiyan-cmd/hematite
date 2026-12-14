@@ -15,6 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 hematite-core = { path = "../hematite-core" }
+hematite-android = { path = "../hematite-android" }
 anyhow.workspace = true
 clap.workspace = true
 serde.workspace = true

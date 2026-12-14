@@ -5,6 +5,7 @@
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use hematite_android::{AdbClient, Device, DeviceState};
 use hematite_core::doctor;
 use std::process::ExitCode;
 
@@ -27,6 +28,8 @@ struct Cli {
 enum Command {
     /// Check whether this machine is ready to transfer.
     Doctor,
+    /// List connected Android phones and what state they are in.
+    Devices,
     /// Print version and build information.
     Version,
 }
@@ -58,7 +61,8 @@ fn init_tracing() {
 
 fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
-        Command::Doctor => doctor_command(&cli.json),
+        Command::Doctor => doctor_command(cli.json),
+        Command::Devices => devices_command(cli.json),
         Command::Version => version(cli.json),
     }
 }
@@ -79,10 +83,10 @@ fn version(json: bool) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn doctor_command(json: &bool) -> Result<ExitCode> {
+fn doctor_command(json: bool) -> Result<ExitCode> {
     let report = doctor::run();
 
-    if *json {
+    if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         println!("Hematite {} readiness check\n", report.version);
@@ -107,4 +111,63 @@ fn doctor_command(json: &bool) -> Result<ExitCode> {
     } else {
         ExitCode::FAILURE
     })
+}
+
+fn devices_command(json: bool) -> Result<ExitCode> {
+    let client = AdbClient::local();
+    match client.devices() {
+        Ok(devices) => {
+            if json {
+                let payload = serde_json::json!({ "ok": true, "devices": devices });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                print_devices(&devices);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(err) => {
+            if json {
+                let payload = serde_json::json!({
+                    "ok": false,
+                    "error": err.to_string(),
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                eprintln!("{err}");
+            }
+            Ok(ExitCode::FAILURE)
+        }
+    }
+}
+
+fn print_devices(devices: &[Device]) {
+    if devices.is_empty() {
+        println!("No phones found.");
+        println!();
+        println!("Connect a phone with a USB cable, then on the phone open");
+        println!("  Settings > Developer options and turn on USB debugging.");
+        println!("A prompt will appear on the phone: allow this computer.");
+        return;
+    }
+
+    println!(
+        "{} phone{} connected\n",
+        devices.len(),
+        if devices.len() == 1 { "" } else { "s" }
+    );
+    for device in devices {
+        println!("  {:<24} {}", device.serial, explain(&device.state));
+    }
+}
+
+fn explain(state: &DeviceState) -> &'static str {
+    match state {
+        DeviceState::Device => "ready",
+        DeviceState::Unauthorized => "waiting for you to allow this computer on the phone",
+        DeviceState::Offline => "not responding; try another cable or port",
+        DeviceState::Recovery => "in recovery mode",
+        DeviceState::Bootloader => "in the bootloader; Android is not running",
+        DeviceState::Sideload => "waiting for an update package",
+        DeviceState::Other(_) => "in an unrecognised state",
+    }
 }
