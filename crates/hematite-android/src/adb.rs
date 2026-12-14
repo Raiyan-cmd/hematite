@@ -12,7 +12,7 @@ use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::time::Duration;
 use thiserror::Error;
 
-use crate::{contacts, content, messages};
+use crate::{contacts, content, messages, photos};
 
 /// Port the local device bridge listens on.
 pub const DEFAULT_ADB_PORT: u16 = 5037;
@@ -85,6 +85,31 @@ impl fmt::Display for DeviceState {
             Self::Sideload => f.write_str("sideload"),
             Self::Other(raw) => f.write_str(raw),
         }
+    }
+}
+
+/// What the phone reports about a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct FileStat {
+    /// Unix mode bits, including the file type.
+    pub mode: u32,
+    /// Size in bytes.
+    pub size: u64,
+    /// Last modification time, seconds since the Unix epoch.
+    pub modified: u32,
+}
+
+impl FileStat {
+    /// Whether this entry is a directory.
+    #[must_use]
+    pub fn is_dir(&self) -> bool {
+        self.mode & 0o170_000 == 0o040_000
+    }
+
+    /// Whether this entry is a regular file.
+    #[must_use]
+    pub fn is_file(&self) -> bool {
+        self.mode & 0o170_000 == 0o100_000
     }
 }
 
@@ -201,7 +226,6 @@ impl AdbClient {
     }
 
     /// Query a content provider and return its rows.
-    ///
     /// The shell's `content query` prints one line per row; a failing query
     /// (unknown provider, revoked permission) becomes an error rather than an
     /// empty list, so callers never mistake "denied" for "none".
@@ -251,6 +275,26 @@ impl AdbClient {
         Ok(messages::from_rows(&rows))
     }
 
+    /// Every photo the media library knows about, in its own order.
+    pub fn photos(&self, serial: &str) -> Result<Vec<photos::MediaItem>, AdbError> {
+        let rows = self.query_rows(
+            serial,
+            "content://media/external/images/media",
+            &["_data", "_size", "date_modified"],
+        )?;
+        Ok(photos::from_rows(&rows))
+    }
+
+    /// Every video the media library knows about, in its own order.
+    pub fn videos(&self, serial: &str) -> Result<Vec<photos::MediaItem>, AdbError> {
+        let rows = self.query_rows(
+            serial,
+            "content://media/external/video/media",
+            &["_data", "_size", "date_modified"],
+        )?;
+        Ok(photos::from_rows(&rows))
+    }
+
     /// Run a shell command on one device and collect its output.
     /// Uses the framed shell protocol so the command's exit status survives; a
     /// non-zero status is returned as data, not as a transport error, because
@@ -282,6 +326,91 @@ impl AdbClient {
     fn open_transport(&self, stream: &mut TcpStream, serial: &str) -> Result<(), AdbError> {
         write_request(stream, &format!("host:transport:{serial}"))?;
         expect_okay(stream)
+    }
+
+    /// Ask the device about a file. `None` means it does not exist.
+    pub fn stat(&self, serial: &str, path: &str) -> Result<Option<FileStat>, AdbError> {
+        let mut stream = self.connect()?;
+        self.open_transport(&mut stream, serial)?;
+        write_request(&mut stream, "sync:")?;
+        expect_okay(&mut stream)?;
+
+        write_sync_request(&mut stream, *b"STAT", path)?;
+        let reply = read_exact_array::<16>(&mut stream)?;
+        if &reply[0..4] == b"FAIL" {
+            let length = u32::from_le_bytes([reply[4], reply[5], reply[6], reply[7]]) as usize;
+            let mut message = vec![0_u8; length.min(4096)];
+            stream.read_exact(&mut message)?;
+            return Err(AdbError::Rejected(
+                String::from_utf8_lossy(&message).into_owned(),
+            ));
+        }
+        if &reply[0..4] != b"STAT" {
+            return Err(AdbError::Protocol(format!(
+                "expected STAT, got {:?}",
+                String::from_utf8_lossy(&reply[0..4])
+            )));
+        }
+        let mode = u32::from_le_bytes([reply[4], reply[5], reply[6], reply[7]]);
+        if mode == 0 {
+            return Ok(None);
+        }
+        Ok(Some(FileStat {
+            mode,
+            size: u32::from_le_bytes([reply[8], reply[9], reply[10], reply[11]]) as u64,
+            modified: u32::from_le_bytes([reply[12], reply[13], reply[14], reply[15]]),
+        }))
+    }
+
+    /// Copy one file from the phone into `writer`, returning the bytes written.
+    ///
+    /// Data streams through in chunks; nothing is buffered whole, so a 4 GB
+    /// video costs the same memory as a text file.
+    pub fn pull_to<W: Write>(
+        &self,
+        serial: &str,
+        remote: &str,
+        writer: &mut W,
+    ) -> Result<u64, AdbError> {
+        let mut stream = self.connect()?;
+        self.open_transport(&mut stream, serial)?;
+        write_request(&mut stream, "sync:")?;
+        expect_okay(&mut stream)?;
+        write_sync_request(&mut stream, *b"RECV", remote)?;
+
+        let mut total = 0_u64;
+        let mut buffer = vec![0_u8; 64 * 1024];
+        loop {
+            let header = read_exact_array::<8>(&mut stream)?;
+            let length = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
+            match &header[0..4] {
+                b"DATA" => {
+                    let mut remaining = length;
+                    while remaining > 0 {
+                        let want = remaining.min(buffer.len());
+                        stream.read_exact(&mut buffer[..want])?;
+                        writer.write_all(&buffer[..want]).map_err(AdbError::Io)?;
+                        remaining -= want;
+                        total += want as u64;
+                    }
+                }
+                b"DONE" => break,
+                b"FAIL" => {
+                    let mut message = vec![0_u8; length.min(4096)];
+                    stream.read_exact(&mut message)?;
+                    return Err(AdbError::Rejected(
+                        String::from_utf8_lossy(&message).into_owned(),
+                    ));
+                }
+                other => {
+                    return Err(AdbError::Protocol(format!(
+                        "unexpected sync packet {:?}",
+                        String::from_utf8_lossy(other)
+                    )));
+                }
+            }
+        }
+        Ok(total)
     }
 
     fn query(&self, service: &str) -> Result<String, AdbError> {
@@ -344,6 +473,15 @@ fn read_reply(stream: &mut TcpStream) -> Result<String, AdbError> {
             String::from_utf8_lossy(other)
         ))),
     }
+}
+
+/// Frame one sync-protocol request: four-byte id, little-endian length, path.
+fn write_sync_request(stream: &mut TcpStream, id: [u8; 4], path: &str) -> Result<(), AdbError> {
+    stream.write_all(&id)?;
+    stream.write_all(&(path.len() as u32).to_le_bytes())?;
+    stream.write_all(path.as_bytes())?;
+    stream.flush()?;
+    Ok(())
 }
 
 /// Read a bare status word, used when a transport switch has no payload.
@@ -525,6 +663,55 @@ mod tests {
             }
         });
         address
+    }
+
+    /// A bridge that accepts a transport switch, then serves one file.
+    fn fake_pull_bridge(payload: Vec<u8>) -> SocketAddr {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+        let address = listener.local_addr().expect("addr");
+        thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = read_request(&mut stream);
+                let _ = stream.write_all(b"OKAY");
+                let _ = read_request(&mut stream);
+                let _ = stream.write_all(b"OKAY");
+
+                let mut header = [0_u8; 8];
+                if stream.read_exact(&mut header).is_ok() {
+                    let length =
+                        u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
+                    let mut path = vec![0_u8; length];
+                    let _ = stream.read_exact(&mut path);
+                }
+
+                for chunk in payload.chunks(3) {
+                    let mut frame = Vec::new();
+                    frame.extend_from_slice(b"DATA");
+                    frame.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+                    frame.extend_from_slice(chunk);
+                    let _ = stream.write_all(&frame);
+                }
+                let mut done = Vec::new();
+                done.extend_from_slice(b"DONE");
+                done.extend_from_slice(&0_u32.to_le_bytes());
+                let _ = stream.write_all(&done);
+                let _ = stream.flush();
+            }
+        });
+        address
+    }
+
+    #[test]
+    fn pulls_a_file_through_the_sync_protocol() {
+        let address = fake_pull_bridge(b"hello world".to_vec());
+        let client =
+            AdbClient::new(address).with_timeouts(Duration::from_secs(2), Duration::from_secs(2));
+        let mut out = Vec::new();
+        let written = client
+            .pull_to("R58M1234", "/sdcard/a.txt", &mut out)
+            .expect("pull");
+        assert_eq!(written, 11);
+        assert_eq!(out, b"hello world");
     }
 
     #[test]

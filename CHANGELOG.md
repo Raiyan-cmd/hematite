@@ -16,6 +16,6 @@ below `Unreleased` are generated from Conventional Commits at release time.
   unauthorized prompt and offline cables.
 - Device bridge client: host-protocol queries, transport switching, and framed
   shell execution with exit status.
-- CI on Windows and Linux: formatting, clippy, tests, dependency policy.
+- `hematite photos` streaming copies over the device's file protocol, with\n  skip-if-present resume and per-file failure reporting.\n- CI on Windows and Linux: formatting, clippy, tests, dependency policy.
 
 [Unreleased]: https://github.com/Raiyan-cmd/hematite/commits/main

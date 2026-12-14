@@ -56,6 +56,29 @@ $ hematite devices
   R58M1234                 ready
 ```
 
+Read contacts and messages:
+
+```console
+$ hematite contacts --out contacts.json
+134 contacts on R58M1234
+
+$ hematite messages --out messages.json
+388 messages on R58M1234 (264 received, 124 sent)
+```
+
+Copy photos, and optionally videos:
+
+```console
+$ hematite photos --out D:\phone-backup --videos
+  [1/1650] 20260415_010608.jpg (3.1 MB)
+  [2/1650] 20260415_010612.jpg (2.8 MB)
+  ...
+Copied 1650, skipped 0, failed 0 (4.2 GB total) into D:\phone-backup
+```
+
+Running the same command again skips files that are already there, so an
+interrupted copy is resumed by simply repeating it.
+
 ## How it works
 
 ```
@@ -74,9 +97,9 @@ own.
 
 | Milestone | Goal |
 | --- | --- |
-| 0 | Foundation: workspace, CI, `doctor` — **in progress** |
+| 0 | Foundation: workspace, CI, `doctor` — **done** |
 | 1 | Detect phones, authorize, hotplug — **discovery done** |
-| 2 | Extract contacts, messages, call logs, calendars, media |
+| 2 | Extract contacts, messages, call logs, calendars, media — **contacts, messages and photos done** |
 | 3 | Transfer engine with resume and verification |
 | 4 | Backup and restore |
 | 5 | Windows desktop app |

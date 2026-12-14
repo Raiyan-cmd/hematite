@@ -52,6 +52,21 @@ enum Command {
         #[arg(long, value_name = "FILE")]
         out: Option<PathBuf>,
     },
+    /// Copy photos (and optionally videos) from a phone.
+    Photos {
+        /// Phone serial. Optional when exactly one phone is connected.
+        #[arg(long)]
+        serial: Option<String>,
+        /// Folder to copy into.
+        #[arg(long, value_name = "DIR", default_value = "photos")]
+        out: PathBuf,
+        /// Copy at most this many files.
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Include videos as well as photos.
+        #[arg(long)]
+        videos: bool,
+    },
     /// Print version and build information.
     Version,
 }
@@ -87,6 +102,12 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Devices => devices_command(cli.json),
         Command::Contacts { serial, out } => contacts_command(cli.json, serial, out),
         Command::Messages { serial, out } => messages_command(cli.json, serial, out),
+        Command::Photos {
+            serial,
+            out,
+            limit,
+            videos,
+        } => photos_command(cli.json, serial, out, limit, videos),
         Command::Version => version(cli.json),
     }
 }
@@ -147,6 +168,128 @@ fn contacts_command(json: bool, serial: Option<String>, out: Option<PathBuf>) ->
     }
 
     Ok(ExitCode::SUCCESS)
+}
+
+fn photos_command(
+    json: bool,
+    serial: Option<String>,
+    out: PathBuf,
+    limit: Option<usize>,
+    videos: bool,
+) -> Result<ExitCode> {
+    use hematite_android::human_size;
+    use std::fs::File;
+
+    let client = AdbClient::local();
+
+    let serial = match resolve_serial(&client, serial) {
+        Ok(serial) => serial,
+        Err(message) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": false,
+                        "error": message,
+                    }))?
+                );
+            } else {
+                eprintln!("{message}");
+            }
+            return Ok(ExitCode::FAILURE);
+        }
+    };
+
+    let mut items = client.photos(&serial)?;
+    if videos {
+        items.extend(client.videos(&serial)?);
+    }
+    if let Some(limit) = limit {
+        items.truncate(limit);
+    }
+
+    std::fs::create_dir_all(&out)?;
+
+    let total = items.len();
+    let mut copied = 0_usize;
+    let mut skipped = 0_usize;
+    let mut failed = 0_usize;
+    let mut bytes = 0_u64;
+
+    for (index, item) in items.iter().enumerate() {
+        let destination = out.join(item.file_name());
+        let position = index + 1;
+
+        if let Ok(metadata) = std::fs::metadata(&destination)
+            && metadata.len() == item.size
+            && item.size > 0
+        {
+            skipped += 1;
+            if !json {
+                println!("  [{position}/{total}] {} already here", item.file_name());
+            }
+            continue;
+        }
+
+        match File::create(&destination) {
+            Ok(mut file) => match client.pull_to(&serial, &item.path, &mut file) {
+                Ok(written) => {
+                    copied += 1;
+                    bytes += written;
+                    if !json {
+                        println!(
+                            "  [{position}/{total}] {} ({})",
+                            item.file_name(),
+                            human_size(written)
+                        );
+                    }
+                }
+                Err(err) => {
+                    failed += 1;
+                    let _ = std::fs::remove_file(&destination);
+                    if !json {
+                        println!("  [{position}/{total}] {} failed: {err}", item.file_name());
+                    }
+                }
+            },
+            Err(err) => {
+                failed += 1;
+                if !json {
+                    println!(
+                        "  [{position}/{total}] {} cannot be written: {err}",
+                        item.file_name()
+                    );
+                }
+            }
+        }
+    }
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": failed == 0,
+                "copied": copied,
+                "skipped": skipped,
+                "failed": failed,
+                "bytes": bytes,
+                "destination": out.display().to_string(),
+            }))?
+        );
+    } else {
+        println!();
+        println!(
+            "Copied {copied}, skipped {skipped}, failed {failed} ({} total) into {}",
+            human_size(bytes),
+            out.display()
+        );
+    }
+
+    Ok(if failed == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
 }
 
 fn print_contacts(serial: &str, contacts: &[Contact]) {
