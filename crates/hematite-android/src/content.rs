@@ -24,11 +24,37 @@ impl Row {
 
 /// Parse the complete output of a `content query`.
 ///
-/// Lines that are not rows (`No result found.`, blank lines) are ignored, so a
-/// provider that returned nothing yields an empty list rather than an error.
+/// Records are separated by `Row: ` markers rather than newlines, because a
+/// message body can itself contain line breaks. Lines that are not rows
+/// (`No result found.`, blank lines) are ignored, so a provider that returned
+/// nothing yields an empty list rather than an error.
 #[must_use]
 pub fn parse_rows(output: &str) -> Vec<Row> {
-    output.lines().filter_map(parse_row).collect()
+    let mut records: Vec<String> = Vec::new();
+    let mut current = String::new();
+
+    for line in output.lines() {
+        if line.trim() == "No result found." {
+            continue;
+        }
+        if line.starts_with("Row: ") {
+            if !current.is_empty() {
+                records.push(std::mem::take(&mut current));
+            }
+            current.push_str(line);
+        } else if !current.is_empty() {
+            current.push('\n');
+            current.push_str(line);
+        }
+    }
+    if !current.is_empty() {
+        records.push(current);
+    }
+
+    records
+        .iter()
+        .filter_map(|record| parse_row(record))
+        .collect()
 }
 
 fn parse_row(line: &str) -> Option<Row> {
@@ -129,6 +155,15 @@ mod tests {
         let rows = parse_rows("Row: 0 _id=3, body=, address=555");
         assert_eq!(rows[0].get("body"), Some(""));
         assert_eq!(rows[0].get("address"), Some("555"));
+    }
+
+    #[test]
+    fn keeps_values_that_span_lines() {
+        let output = "Row: 0 _id=1, body=first line\nsecond line\nRow: 1 _id=2, body=plain\n";
+        let rows = parse_rows(output);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].get("body"), Some("first line\nsecond line"));
+        assert_eq!(rows[1].get("_id"), Some("2"));
     }
 
     #[test]

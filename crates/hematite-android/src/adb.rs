@@ -12,7 +12,7 @@ use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::time::Duration;
 use thiserror::Error;
 
-use crate::{contacts, content};
+use crate::{contacts, content, messages};
 
 /// Port the local device bridge listens on.
 pub const DEFAULT_ADB_PORT: u16 = 5037;
@@ -241,6 +241,16 @@ impl AdbClient {
         Ok(contacts::from_rows(&rows))
     }
 
+    /// Every stored text message, oldest position first as the phone returns it.
+    pub fn messages(&self, serial: &str) -> Result<Vec<messages::Message>, AdbError> {
+        let rows = self.query_rows(
+            serial,
+            "content://sms",
+            &["_id", "address", "date", "type", "body"],
+        )?;
+        Ok(messages::from_rows(&rows))
+    }
+
     /// Run a shell command on one device and collect its output.
     /// Uses the framed shell protocol so the command's exit status survives; a
     /// non-zero status is returned as data, not as a transport error, because
@@ -417,6 +427,9 @@ mod tests {
         let address = listener.local_addr().expect("addr");
         thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
+                // Drain the request first: answering before reading lets the
+                // close arrive as a reset and throw the reply away.
+                let _ = read_request(&mut stream);
                 let _ = stream.write_all(reply.as_bytes());
                 let _ = stream.flush();
             }

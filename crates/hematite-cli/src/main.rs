@@ -5,10 +5,13 @@
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use hematite_android::{AdbClient, Contact, Device, DeviceState};
+use hematite_android::{AdbClient, Contact, Device, DeviceState, Message};
 use hematite_core::doctor;
 use std::path::PathBuf;
 use std::process::ExitCode;
+
+/// How many rows a human-readable listing shows before summarising the rest.
+const PREVIEW_LIMIT: usize = 20;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -37,6 +40,15 @@ enum Command {
         #[arg(long)]
         serial: Option<String>,
         /// Also write the contacts to this file as JSON.
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
+    },
+    /// Read text messages from a phone.
+    Messages {
+        /// Phone serial. Optional when exactly one phone is connected.
+        #[arg(long)]
+        serial: Option<String>,
+        /// Also write the messages to this file as JSON.
         #[arg(long, value_name = "FILE")]
         out: Option<PathBuf>,
     },
@@ -74,6 +86,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Doctor => doctor_command(cli.json),
         Command::Devices => devices_command(cli.json),
         Command::Contacts { serial, out } => contacts_command(cli.json, serial, out),
+        Command::Messages { serial, out } => messages_command(cli.json, serial, out),
         Command::Version => version(cli.json),
     }
 }
@@ -148,8 +161,92 @@ fn print_contacts(serial: &str, contacts: &[Contact]) {
         .max()
         .unwrap_or(0)
         .min(40);
-    for contact in contacts {
+    for contact in contacts.iter().take(PREVIEW_LIMIT) {
         println!("  {:<width$}  {}", contact.name, contact.number);
+    }
+    print_remainder(contacts.len());
+}
+
+fn messages_command(json: bool, serial: Option<String>, out: Option<PathBuf>) -> Result<ExitCode> {
+    let client = AdbClient::local();
+
+    let serial = match resolve_serial(&client, serial) {
+        Ok(serial) => serial,
+        Err(message) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": false,
+                        "error": message,
+                    }))?
+                );
+            } else {
+                eprintln!("{message}");
+            }
+            return Ok(ExitCode::FAILURE);
+        }
+    };
+
+    let messages = client.messages(&serial)?;
+
+    if let Some(path) = out.as_deref() {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, serde_json::to_vec_pretty(&messages)?)?;
+    }
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&messages)?);
+    } else {
+        print_messages(&serial, &messages);
+        if let Some(path) = out {
+            println!("\nSaved to {}", path.display());
+        }
+    }
+
+    Ok(ExitCode::SUCCESS)
+}
+
+fn print_messages(serial: &str, messages: &[Message]) {
+    use hematite_android::Direction;
+
+    if messages.is_empty() {
+        println!("No messages found on {serial}.");
+        return;
+    }
+    let incoming = messages
+        .iter()
+        .filter(|m| m.direction == Direction::Incoming)
+        .count();
+    let outgoing = messages
+        .iter()
+        .filter(|m| m.direction == Direction::Outgoing)
+        .count();
+    println!(
+        "{} messages on {serial} ({incoming} received, {outgoing} sent)\n",
+        messages.len()
+    );
+
+    for message in messages.iter().take(PREVIEW_LIMIT) {
+        let arrow = if message.direction == Direction::Incoming {
+            "<-"
+        } else {
+            "->"
+        };
+        let first_line = message.body.lines().next().unwrap_or_default();
+        println!("  {arrow} {:<18} {}", message.address, first_line);
+    }
+    print_remainder(messages.len());
+}
+
+fn print_remainder(total: usize) {
+    if total > PREVIEW_LIMIT {
+        println!(
+            "\n  ... and {} more. Use --json or --out to get everything.",
+            total - PREVIEW_LIMIT
+        );
     }
 }
 
