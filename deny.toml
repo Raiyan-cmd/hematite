@@ -27,7 +27,7 @@ allow = [
 
 [bans]
 multiple-versions = "warn"
-wildcard-dependencies = "deny"
+wildcards = "deny"
 
 [sources]
 unknown-registry = "deny"
