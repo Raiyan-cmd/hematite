@@ -12,6 +12,8 @@ use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::time::Duration;
 use thiserror::Error;
 
+use crate::{contacts, content};
+
 /// Port the local device bridge listens on.
 pub const DEFAULT_ADB_PORT: u16 = 5037;
 
@@ -198,8 +200,48 @@ impl AdbClient {
             .map_err(|_| AdbError::Protocol(format!("bad version `{payload}`")))
     }
 
-    /// Run a shell command on one device and collect its output.
+    /// Query a content provider and return its rows.
     ///
+    /// The shell's `content query` prints one line per row; a failing query
+    /// (unknown provider, revoked permission) becomes an error rather than an
+    /// empty list, so callers never mistake "denied" for "none".
+    pub fn query_rows(
+        &self,
+        serial: &str,
+        uri: &str,
+        projection: &[&str],
+    ) -> Result<Vec<content::Row>, AdbError> {
+        let command = if projection.is_empty() {
+            format!("content query --uri {uri}")
+        } else {
+            format!(
+                "content query --uri {uri} --projection {}",
+                projection.join(":")
+            )
+        };
+        let output = self.shell(serial, &command)?;
+        if !output.is_success() {
+            let detail = if output.stderr.trim().is_empty() {
+                output.stdout.trim().to_owned()
+            } else {
+                output.stderr.trim().to_owned()
+            };
+            return Err(AdbError::Rejected(format!("{uri}: {detail}")));
+        }
+        Ok(content::parse_rows(&output.stdout))
+    }
+
+    /// Every stored phone number with the name attached to it.
+    pub fn contacts(&self, serial: &str) -> Result<Vec<contacts::Contact>, AdbError> {
+        let rows = self.query_rows(
+            serial,
+            "content://com.android.contacts/data/phones",
+            &["display_name", "data1"],
+        )?;
+        Ok(contacts::from_rows(&rows))
+    }
+
+    /// Run a shell command on one device and collect its output.
     /// Uses the framed shell protocol so the command's exit status survives; a
     /// non-zero status is returned as data, not as a transport error, because
     /// callers often want to inspect it.

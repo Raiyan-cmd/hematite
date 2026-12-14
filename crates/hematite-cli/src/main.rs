@@ -5,8 +5,9 @@
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use hematite_android::{AdbClient, Device, DeviceState};
+use hematite_android::{AdbClient, Contact, Device, DeviceState};
 use hematite_core::doctor;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 #[derive(Debug, Parser)]
@@ -30,6 +31,15 @@ enum Command {
     Doctor,
     /// List connected Android phones and what state they are in.
     Devices,
+    /// Read contacts from a phone.
+    Contacts {
+        /// Phone serial. Optional when exactly one phone is connected.
+        #[arg(long)]
+        serial: Option<String>,
+        /// Also write the contacts to this file as JSON.
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
+    },
     /// Print version and build information.
     Version,
 }
@@ -63,6 +73,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
         Command::Doctor => doctor_command(cli.json),
         Command::Devices => devices_command(cli.json),
+        Command::Contacts { serial, out } => contacts_command(cli.json, serial, out),
         Command::Version => version(cli.json),
     }
 }
@@ -81,6 +92,87 @@ fn version(json: bool) -> Result<ExitCode> {
         println!("{} / {}", std::env::consts::OS, std::env::consts::ARCH);
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn contacts_command(json: bool, serial: Option<String>, out: Option<PathBuf>) -> Result<ExitCode> {
+    let client = AdbClient::local();
+
+    let serial = match resolve_serial(&client, serial) {
+        Ok(serial) => serial,
+        Err(message) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": false,
+                        "error": message,
+                    }))?
+                );
+            } else {
+                eprintln!("{message}");
+            }
+            return Ok(ExitCode::FAILURE);
+        }
+    };
+
+    let contacts = client.contacts(&serial)?;
+
+    if let Some(path) = out.as_deref() {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, serde_json::to_vec_pretty(&contacts)?)?;
+    }
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&contacts)?);
+    } else {
+        print_contacts(&serial, &contacts);
+        if let Some(path) = out {
+            println!("\nSaved to {}", path.display());
+        }
+    }
+
+    Ok(ExitCode::SUCCESS)
+}
+
+fn print_contacts(serial: &str, contacts: &[Contact]) {
+    if contacts.is_empty() {
+        println!("No contacts found on {serial}.");
+        return;
+    }
+    println!("{} contacts on {serial}\n", contacts.len());
+    let width = contacts
+        .iter()
+        .map(|c| c.name.len())
+        .max()
+        .unwrap_or(0)
+        .min(40);
+    for contact in contacts {
+        println!("  {:<width$}  {}", contact.name, contact.number);
+    }
+}
+
+fn resolve_serial(client: &AdbClient, requested: Option<String>) -> Result<String, String> {
+    if let Some(serial) = requested {
+        return Ok(serial);
+    }
+    let devices = client.devices().map_err(|err| err.to_string())?;
+    let usable: Vec<_> = devices.iter().filter(|d| d.state.is_usable()).collect();
+    match usable.as_slice() {
+        [] => Err(
+            "No phone is ready. Connect one with a cable and allow the debugging prompt on the phone."
+                .to_owned(),
+        ),
+        [only] => Ok(only.serial.clone()),
+        many => {
+            let names: Vec<_> = many.iter().map(|d| d.serial.as_str()).collect();
+            Err(format!(
+                "Several phones are connected: {}. Choose one with --serial.",
+                names.join(", ")
+            ))
+        }
+    }
 }
 
 fn doctor_command(json: bool) -> Result<ExitCode> {

@@ -9,7 +9,9 @@
 #![forbid(unsafe_code)]
 
 pub mod adb;
+pub mod contacts;
 pub mod content;
 
 pub use adb::{AdbClient, AdbError, DEFAULT_ADB_PORT, Device, DeviceState, ShellOutput};
+pub use contacts::{Contact, from_rows as contacts_from_rows};
 pub use content::{Row, parse_rows};
